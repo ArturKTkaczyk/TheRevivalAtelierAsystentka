@@ -23,10 +23,10 @@ export default function AnalysisPanel() {
     setResponse(null);
     setRequestError("");
     try {
-      const res = await fetch("/api/analyze", {
+      const res = await fetch("/api/agent", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message }),
+        body: JSON.stringify({ mode: "analyze", message }),
       });
       const type = res.headers.get("Content-Type") ?? "";
       if (type.includes("application/json")) {

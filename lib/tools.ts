@@ -2,33 +2,10 @@ import { tool } from "ai";
 import { z } from "zod";
 import { buildPrzebiegSesji, ETAPY, RODZAJE } from "./session-process";
 
-const TIME_ZONE = "Europe/Warsaw";
-
-/**
- * Narzędzie (function calling) napisane przez nas: aktualna data i godzina w Warszawie.
- * Funkcja `execute` działa na serwerze — model dostaje tylko jej wynik.
- */
-export const aktualnyCzas = tool({
-  description:
-    "Zwraca dzisiejszą datę, dzień tygodnia i aktualną godzinę w strefie czasowej Europe/Warsaw (Polska). " +
-    "Użyj, gdy pytanie zależy od bieżącej daty lub godziny: „dziś”, „jutro”, „pojutrze”, „w ten weekend”, " +
-    "„w przyszłą sobotę”, „za ile dni”, „ile zostało do…”, „która godzina”, „jaki dziś dzień”. " +
-    "Nie zgaduj daty — zawsze najpierw wywołaj to narzędzie.",
-  inputSchema: z.object({}),
-  execute: async () => {
-    const now = new Date();
-    const part = (options: Intl.DateTimeFormatOptions, locale = "pl-PL") =>
-      new Intl.DateTimeFormat(locale, { timeZone: TIME_ZONE, ...options }).format(now);
-
-    return {
-      data: part({ year: "numeric", month: "2-digit", day: "2-digit" }, "en-CA"), // RRRR-MM-DD
-      dataSlownie: part({ day: "numeric", month: "long", year: "numeric" }), // np. 2 grudnia 2026
-      dzienTygodnia: part({ weekday: "long" }), // np. środa
-      godzina: part({ hour: "2-digit", minute: "2-digit", hour12: false }), // np. 08:36
-      strefaCzasowa: TIME_ZONE,
-    };
-  },
-});
+// Narzędzie czasu przeniesione do lib/agent-tools/czas.ts (teraz z dowolną strefą czasową).
+export { czas } from "./agent-tools/czas";
+/** @deprecated Stara nazwa — używa jej tylko stary endpoint /api/chat (do usunięcia razem z nim). */
+export { czas as aktualnyCzas } from "./agent-tools/czas";
 
 /**
  * Narzędzie (function calling): przebieg sesji — przed, w trakcie i po.

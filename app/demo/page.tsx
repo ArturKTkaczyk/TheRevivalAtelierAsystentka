@@ -28,7 +28,9 @@ export default async function DemoPage() {
       </div>
       <header className="brand">
         {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img src="/logo-stacked.svg" alt="The Revival Atelier — Warsaw" className="logo" />
+        <img src="/logo-stacked.svg" alt="The Revival Atelier — Warsaw" className="logo logo-on-dark" />
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img src="/logo-stacked-light.svg" alt="The Revival Atelier — Warsaw" className="logo logo-on-light" />
         <h1>Demo: few-shot i rozumowanie</h1>
       </header>
 

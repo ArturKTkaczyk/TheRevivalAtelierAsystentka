@@ -7,7 +7,7 @@ import { MockLanguageModelV4, convertArrayToReadableStream } from "ai/test";
 import { runAgentChat } from "../lib/agent-chat.ts";
 import { parseFileAnalysisBody, runFileAnalysis } from "../lib/file-analysis-ai.ts";
 import { createImageTool } from "../lib/image-tool.ts";
-import { aktualnyCzas, przebiegSesji } from "../lib/tools.ts";
+import { czas, przebiegSesji } from "../lib/tools.ts";
 
 console.error = () => {};
 
@@ -43,7 +43,7 @@ function imageCallingModel() {
   });
 }
 
-const tools = () => ({ generujObraz: createImageTool(fakeGenerator), aktualnyCzas, przebiegSesji });
+const tools = () => ({ generujObraz: createImageTool(fakeGenerator), czas, przebiegSesji });
 const userMsg = (text) => [{ id: "u1", role: "user", parts: [{ type: "text", text }] }];
 const promptText = (call) => JSON.stringify(call.prompt);
 
@@ -76,20 +76,36 @@ test("chat: przycisk „Wygeneruj obraz” wymusza narzędzie tylko w pierwszym 
   assert.notDeepEqual(m.doStreamCalls[1].toolChoice, { type: "tool", toolName: "generujObraz" });
 });
 
-test("chat: limit kroków — model wołający narzędzie w kółko zatrzymuje się po 5 krokach", async () => {
+test("chat: limit 6 kroków — ostatni krok bez narzędzi, z poleceniem podsumowania, oznaczony jako zatrzymany", async () => {
+  // atrapa, która w każdym kroku chce wołać narzędzie (nawet gdy narzędzia są wyłączone)
   const m = new MockLanguageModelV4({
     doStream: async () => ({
       stream: convertArrayToReadableStream([
-        { type: "tool-call", toolCallId: crypto.randomUUID(), toolName: "aktualnyCzas", input: "{}" },
+        { type: "tool-call", toolCallId: crypto.randomUUID(), toolName: "czas", input: "{}" },
         { type: "finish", finishReason: { unified: "tool-calls", raw: "tool_calls" }, usage },
       ]),
     }),
   });
   const sse = await (await runAgentChat({ model: m, modelName: "mock", tools: tools(), messages: userMsg("która godzina?") })).text();
-  assert.equal(m.doStreamCalls.length, 5);
-  // Przeglądarka dostaje informację o przerwaniu → pokaże „Przerwałem po 5 krokach”.
+  assert.equal(m.doStreamCalls.length, 6);
+  // kroki 1–5: narzędzia dostępne; krok 6: bez narzędzi + polecenie podsumowania
+  assert.notEqual(m.doStreamCalls[4].toolChoice?.type, "none");
+  assert.equal(m.doStreamCalls[5].toolChoice?.type, "none");
+  assert.match(promptText(m.doStreamCalls[5]), /To jest ostatni, 6\. krok/);
+  assert.doesNotMatch(promptText(m.doStreamCalls[4]), /To jest ostatni/);
+  // przeglądarka dostaje informację o zatrzymaniu
   assert.match(sse, /"stepLimitReached":true/);
-  assert.match(sse, /"stepLimit":5/);
+  assert.match(sse, /"stepLimit":6/);
+  assert.match(sse, /"steps":6/);
+});
+
+test("instrukcje: ReAct — krok po kroku, czytaj wynik, nie zgaduj danych", async () => {
+  const m = imageCallingModel();
+  await (await runAgentChat({ model: m, modelName: "mock", tools: tools(), messages: userMsg("x") })).text();
+  const p = promptText(m.doStreamCalls[0]);
+  assert.match(p, /pracuj krok po kroku: użyj narzędzia, przeczytaj jego wynik i dopiero wtedy zdecyduj o następnym kroku/);
+  assert.match(p, /Nie zgaduj danych, które możesz sprawdzić/);
+  assert.match(p, /najwyżej 6 kroków/);
 });
 
 test("chat: odpowiedź zakończona normalnie nie jest oznaczona jako przerwana", async () => {
@@ -101,7 +117,7 @@ test("chat: odpowiedź zakończona normalnie nie jest oznaczona jako przerwana",
 test("instrukcje: przy zadaniu złożonym najpierw zbierz informacje, potem twórz", async () => {
   const m = imageCallingModel();
   await (await runAgentChat({ model: m, modelName: "mock", tools: tools(), messages: userMsg("x") })).text();
-  assert.match(promptText(m.doStreamCalls[0]), /najpierw zbierz informacje, potem twórz/);
+  assert.match(promptText(m.doStreamCalls[0]), /[Nn]ajpierw zbierz informacje, potem twórz/);
 });
 
 test("historia: wcześniejszy obraz z narzędzia nie wraca do modelu (toModelOutput)", async () => {
@@ -184,4 +200,43 @@ test("analyze (plik): walidacja wejścia", () => {
   const bigPdf = "data:application/pdf;base64," + "A".repeat(Math.ceil((3 * 1024 * 1024 + 10) * 4 / 3));
   assert.ok("error" in parseFileAnalysisBody({ file: { url: bigPdf, mediaType: "application/pdf" } }));
   assert.ok(!("error" in parseFileAnalysisBody({ file: { url: PNG, mediaType: "image/png" } })));
+});
+
+// ---------- pełny zestaw narzędzi (lib/agent-tools) ----------
+import { createOpenRouter } from "@openrouter/ai-sdk-provider";
+import { buildAgentTools } from "../lib/agent-tools/index.ts";
+
+test("zestaw narzędzi: wszystkie trafiają do modelu, kalkulator działa w pętli agenta", async () => {
+  const all = buildAgentTools({ openrouter: createOpenRouter({ apiKey: "test" }), apiKey: "test", imageGenerator: fakeGenerator });
+  const expected = [
+    "web_search", "generujObraz", "przebiegSesji", "czas", "pogoda", "waluty", "swieta", "wikipedia",
+    "kalkulator", "notatki", "stylizacje", "biuroPodrozy", "prezentacjaProduktu", "diagnostyka",
+  ];
+  assert.deepEqual(Object.keys(all).sort(), [...expected].sort());
+
+  let call = 0;
+  const m = new MockLanguageModelV4({
+    doStream: async () => ({
+      stream: convertArrayToReadableStream(
+        ++call === 1
+          ? [
+              { type: "tool-call", toolCallId: "k1", toolName: "kalkulator", input: JSON.stringify({ dzialanie: "dodawanie", liczby: [3800, 1500] }) },
+              { type: "finish", finishReason: { unified: "tool-calls", raw: "tool_calls" }, usage },
+            ]
+          : [
+              { type: "text-start", id: "t" },
+              { type: "text-delta", id: "t", delta: "Razem 5300 zł." },
+              { type: "text-end", id: "t" },
+              { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage },
+            ],
+      ),
+    }),
+  });
+  const sse = await (await runAgentChat({ model: m, modelName: "mock", tools: all, messages: userMsg("La Maison + album?") })).text();
+  // model widzi wszystkie narzędzia (z poprawnymi schematami JSON)
+  const names = m.doStreamCalls[0].tools.map((t) => t.name ?? t.id);
+  for (const n of expected.filter((x) => x !== "web_search")) assert.ok(names.includes(n), `brak narzędzia ${n}`);
+  // wynik kalkulatora wraca do modelu i do przeglądarki
+  assert.match(JSON.stringify(m.doStreamCalls[1].prompt), /3800 \+ 1500 = 5300/);
+  assert.match(sse, /"toolName":"kalkulator"/);
 });

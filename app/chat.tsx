@@ -4,8 +4,10 @@ import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport, getToolName, isToolUIPart, type FileUIPart, type SourceUrlUIPart, type UIMessage } from "ai";
 import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import AnalysisPanel from "./analysis-panel";
+import ThemeToggle from "./theme-toggle";
 import type { PrzebiegSesji } from "../lib/session-process";
 import type { GeneratedImageOutput } from "../lib/image-tool";
+import type { PrezentacjaOutput } from "../lib/agent-tools/prezentacja";
 import {
   ANALYZE_FILE_TYPES,
   MAX_ANALYZE_IMAGE_BYTES,
@@ -32,10 +34,64 @@ function messageSources(m: UIMessage): SourceUrlUIPart[] {
 /** Etykiety narzędzi pokazywane nad odpowiedzią. */
 const TOOL_LABELS: Record<string, string> = {
   web_search: "🔎 wyszukiwanie",
-  aktualnyCzas: "🕒 aktualnyCzas",
+  aktualnyCzas: "🕒 czas", // starsza nazwa narzędzia czas
+  czas: "🕒 czas",
   przebiegSesji: "🗺️ przebiegSesji",
   generujObraz: "🎨 generujObraz",
+  pogoda: "🌤️ pogoda",
+  waluty: "💱 waluty",
+  swieta: "📅 święta",
+  wikipedia: "📖 wikipedia",
+  kalkulator: "🧮 kalkulator",
+  notatki: "📝 notatki",
+  stylizacje: "👗 stylizacje",
+  biuroPodrozy: "✈️ biuro podróży",
+  prezentacjaProduktu: "🖼️ prezentacja produktu",
+  diagnostyka: "🩺 diagnostyka",
 };
+
+/** Wyniki narzędzia prezentacjaProduktu (galeria zdjęć poglądowych). */
+function productPresentations(m: UIMessage): Extract<PrezentacjaOutput, { ok: true }>[] {
+  const out: Extract<PrezentacjaOutput, { ok: true }>[] = [];
+  for (const p of m.parts) {
+    if (isToolUIPart(p) && getToolName(p) === "prezentacjaProduktu" && p.state === "output-available") {
+      const o = p.output as PrezentacjaOutput;
+      if (o?.ok) out.push(o);
+    }
+  }
+  return out;
+}
+
+/** Galeria produktu po sesji — zdjęcia z serwera Unsplash, z podpisem autora i Unsplash (wymóg Unsplash). */
+function ProductPresentation({ data }: { data: Extract<PrezentacjaOutput, { ok: true }> }) {
+  return (
+    <div className="product">
+      <div className="product-title">Propozycja: {data.produkt}</div>
+      <p className="product-offer">{data.oferta}</p>
+      <div className="product-grid">
+        {data.zdjecia.map((z) => (
+          <figure key={z.url}>
+            <a href={z.url} target="_blank" rel="noopener noreferrer">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src={z.miniatura} alt={z.opis ?? data.produkt} loading="lazy" />
+            </a>
+            <figcaption>
+              Fot.{" "}
+              <a href={z.autorLink} target="_blank" rel="noopener noreferrer">
+                {z.autor}
+              </a>{" "}
+              /{" "}
+              <a href={z.unsplashLink} target="_blank" rel="noopener noreferrer">
+                Unsplash
+              </a>
+            </figcaption>
+          </figure>
+        ))}
+      </div>
+      <p className="product-note">{data.uwaga}</p>
+    </div>
+  );
+}
 
 /** Wywołania narzędzia generujObraz w wiadomości (stan + wynik). */
 function imageToolParts(m: UIMessage) {
@@ -112,28 +168,86 @@ function SessionTimeline({ data }: { data: PrzebiegSesji }) {
 }
 
 /**
- * Narzędzia użyte w odpowiedzi — PO KOLEI, tak jak wołał je agent.
- * Kolejne wywołania tego samego narzędzia jedno po drugim łączymy w „×2”, „×3”.
+ * Kroki agenta PO KOLEI: numer kroku (wywołania modelu) i narzędzia użyte w tym kroku.
+ * Kroki bez narzędzi (sama odpowiedź tekstowa) pomijamy.
  */
-function usedTools(m: UIMessage): { name: string; count: number }[] {
-  const order: string[] = [];
+function agentSteps(m: UIMessage): { step: number; tools: string[] }[] {
+  const steps: { step: number; tools: string[] }[] = [];
   let step = 0;
-  let searchStep = -1;
+  const current = () => {
+    if (step === 0) step = 1; // na wszelki wypadek, gdyby brakowało znacznika początku kroku
+    let s = steps.find((x) => x.step === step);
+    if (!s) {
+      s = { step, tools: [] };
+      steps.push(s);
+    }
+    return s;
+  };
   for (const p of m.parts) {
     if (p.type === "step-start") step++;
-    if (isToolUIPart(p)) order.push(getToolName(p));
-    // Wyszukiwanie wykonuje OpenRouter po swojej stronie — ślad po nim to źródła (raz na krok).
-    if (p.type === "source-url" && searchStep !== step) {
-      order.push("web_search");
-      searchStep = step;
+    else if (isToolUIPart(p)) current().tools.push(getToolName(p));
+    // Wyszukiwanie wykonuje OpenRouter po swojej stronie — ślad po nim to źródła w danym kroku.
+    else if (p.type === "source-url") {
+      const s = current();
+      if (!s.tools.includes("web_search")) s.tools.push("web_search");
     }
   }
-  const out: { name: string; count: number }[] = [];
-  for (const name of order) {
-    const last = out[out.length - 1];
-    if (last && last.name === name) last.count++;
-    else out.push({ name, count: 1 });
+  return steps.filter((s) => s.tools.length > 0);
+}
+
+/** Etykieta narzędzia bez ikony — do eksportu .md. */
+const plainLabel = (name: string) => (TOOL_LABELS[name] ?? name).replace(/^[^\p{L}]+/u, "");
+
+/** Co udało się ustalić — krótkie podsumowanie wyników narzędzi (gdy agent zatrzymał się bez tekstu). */
+function findings(m: UIMessage): string[] {
+  const out: string[] = [];
+  for (const p of m.parts) {
+    if (!isToolUIPart(p) || p.state !== "output-available") continue;
+    const name = getToolName(p);
+    const o = p.output as Record<string, unknown> & { ok?: boolean; komunikat?: string };
+    const label = plainLabel(name);
+    if (o && o.ok === false) {
+      out.push(`${label}: ${o.komunikat ?? "brak danych"}`);
+      continue;
+    }
+    const v = (k: string) => (o?.[k] ?? "") as string;
+    const line = (() => {
+      switch (name) {
+        case "pogoda":
+          return `${v("miasto")} ${v("dzien")}: ${v("opis")}, ${v("temperaturaMinC")}…${v("temperaturaMaxC")}°C`;
+        case "waluty":
+          return v("przeliczenie") || v("opisKursu");
+        case "kalkulator":
+          return v("zapis");
+        case "czas":
+        case "aktualnyCzas":
+          return `${v("dataSlownie")}, ${v("dzienTygodnia")}, ${v("godzina")}`;
+        case "swieta":
+          return `${v("liczba")} dni wolnych (${v("kraj")} ${v("rok")})`;
+        case "wikipedia":
+          return `${v("tytul")} — ${v("link")}`;
+        case "notatki":
+          return `notatek: ${v("liczbaNotatek")}`;
+        case "stylizacje":
+          return `inspiracji: ${(o.inspiracje as unknown[] | undefined)?.length ?? 0}`;
+        case "biuroPodrozy":
+          return `propozycji miejsc: ${(o.propozycje as unknown[] | undefined)?.length ?? 0}`;
+        case "prezentacjaProduktu":
+          return `${v("produkt")} — zdjęć poglądowych: ${(o.zdjecia as unknown[] | undefined)?.length ?? 0}`;
+        case "przebiegSesji":
+          return `przebieg sesji — kroków: ${(o.kroki as unknown[] | undefined)?.length ?? 0}`;
+        case "generujObraz":
+          return "obraz wygenerowany";
+        case "diagnostyka":
+          return `model ${v("model")}, narzędzi: ${(o.narzedzia as unknown[] | undefined)?.length ?? 0}`;
+        default:
+          return "wynik pobrany";
+      }
+    })();
+    out.push(`${label}: ${line}`);
   }
+  const sources = messageSources(m).length;
+  if (sources > 0) out.push(`wyszukiwanie: źródeł ${sources}`);
   return out;
 }
 
@@ -141,6 +255,15 @@ function usedTools(m: UIMessage): { name: string; count: number }[] {
 function stepLimitInfo(m: UIMessage): { reached: boolean; limit: number } {
   const meta = m.metadata as { stepLimitReached?: unknown; stepLimit?: unknown } | undefined;
   return { reached: meta?.stepLimitReached === true, limit: typeof meta?.stepLimit === "number" ? meta.stepLimit : 5 };
+}
+
+/** Domena linku do plakietki źródła, np. „pl.wikipedia.org”. */
+function hostOf(url: string) {
+  try {
+    return new URL(url).hostname.replace(/^www\./, "");
+  } catch {
+    return url;
+  }
 }
 
 const pad = (n: number) => String(n).padStart(2, "0");
@@ -253,13 +376,16 @@ function toMarkdown(
       if (t.output?.ok) lines.push(`_[wygenerowany obraz: „${t.output.opis}” — model: ${t.output.model ?? "nieznany"}]_`, "");
       else if (t.output) lines.push(`_${t.output.error}_`, "");
     }
-    const tools = m.role === "assistant" ? usedTools(m) : [];
-    if (tools.length > 0) {
-      lines.push(`_Narzędzia: ${tools.map((t, k) => `${k + 1}. ${t.name}${t.count > 1 ? ` ×${t.count}` : ""}`).join(" → ")}_`, "");
+    const steps = m.role === "assistant" ? agentSteps(m) : [];
+    if (steps.length > 0) {
+      lines.push(`_Kroki: ${steps.map((st) => `${st.step}. ${st.tools.map(plainLabel).join(" + ")}`).join(" → ")}_`, "");
+    }
+    const limit = stepLimitInfo(m);
+    if (m.role === "assistant" && limit.reached) {
+      lines.push(`_Zatrzymałem się po ${limit.limit} krokach. Co udało się ustalić:_`, "");
+      if (!messageText(m).trim()) for (const f of findings(m)) lines.push(`- ${f}`);
     }
     lines.push(messageText(m).trim(), "");
-    const limit = stepLimitInfo(m);
-    if (m.role === "assistant" && limit.reached) lines.push(`_Przerwałem po ${limit.limit} krokach._`, "");
     const model = messageModel(m);
     if (model && m.role === "assistant" && i > 0 && messageImages(messages[i - 1]).length > 0) {
       lines.push(`_model: ${model}_`, "");
@@ -463,7 +589,8 @@ export default function Chat() {
         return (
           <div key={a.id}>
             <div className="msg user">
-              <span className="author">Ty:</span> 🔍 {a.question || "Przeanalizuj ten plik."}
+              <span className="author">Ty</span>
+              <div className="msg-text">🔍 {a.question || "Przeanalizuj ten plik."}</div>
               <div className="thumbs">
                 {isPdf ? (
                   <a href={a.file.url} target="_blank" rel="noopener noreferrer" className="pdf-thumb" title={a.file.name}>
@@ -479,10 +606,10 @@ export default function Chat() {
               </div>
             </div>
             <div className="msg bot">
+              <span className="author">Maria-Luiza</span>
               <div className="tools-used">
                 <span className="tool-badge">🔍 analiza {isPdf ? "dokumentu" : "obrazu"}</span>
               </div>
-              <span className="author">Maria-Luiza:</span>{" "}
               {a.status === "pending" && <span className="waiting">analizuję plik…</span>}
               {a.status === "error" && <span className="error">{a.error}</span>}
               {a.status === "done" && a.analysis && (
@@ -523,240 +650,300 @@ export default function Chat() {
     window.location.reload();
   }
 
+  // Wyraźny stan „pisze…”: od wysłania do pojawienia się odpowiedzi.
+  const lastMessage = messages[messages.length - 1];
+  const showTyping = status === "submitted" || (status === "streaming" && lastMessage?.role !== "assistant");
+
   return (
-    <main className="container">
-      <div className="topbar">
-        <button type="button" className="logout" onClick={logout}>
-          Wyjdź
-        </button>
-      </div>
-      <header className="brand">
-        {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img src="/logo-stacked.svg" alt="The Revival Atelier — Warsaw" className="logo" />
-        <h1>Asystentka The Revival Atelier</h1>
+    <main className="app">
+      <header className="app-header">
+        <div className="app-header-inner">
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img src="/logo-inline.svg" alt="The Revival Atelier — Warsaw" className="app-logo logo-on-dark" />
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img src="/logo-inline-light.svg" alt="The Revival Atelier — Warsaw" className="app-logo logo-on-light" />
+          <div className="app-title">
+            <h1>Asystentka The Revival Atelier</h1>
+            <p>Maria-Luiza przygotowuje szkice odpowiedzi dla klientek — oferta, przebieg sesji, obrazy i analiza plików.</p>
+          </div>
+          <ThemeToggle />
+          <button type="button" className="logout" onClick={logout}>
+            Wyjdź
+          </button>
+        </div>
+        <div className="tabs" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === "chat"}
+            className={mode === "chat" ? "tab active" : "tab"}
+            onClick={() => setMode("chat")}
+          >
+            Czat
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === "analysis"}
+            className={mode === "analysis" ? "tab active" : "tab"}
+            onClick={() => setMode("analysis")}
+          >
+            Analiza wiadomości
+          </button>
+        </div>
       </header>
 
-      <div className="tabs" role="tablist">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={mode === "chat"}
-          className={mode === "chat" ? "tab active" : "tab"}
-          onClick={() => setMode("chat")}
-        >
-          Czat
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={mode === "analysis"}
-          className={mode === "analysis" ? "tab active" : "tab"}
-          onClick={() => setMode("analysis")}
-        >
-          Analiza wiadomości
-        </button>
-      </div>
-
       {/* Oba tryby zostają w pamięci — przełączanie nie kasuje rozmowy ani wyniku analizy. */}
-      <div hidden={mode !== "analysis"}>
-        <AnalysisPanel />
+      <div className="pane pane-scroll" hidden={mode !== "analysis"}>
+        <div className="pane-inner">
+          <AnalysisPanel />
+        </div>
       </div>
 
-      <div hidden={mode !== "chat"}>
-      <div className="chat" ref={chatRef} onScroll={onScroll}>
-        {messages.map((m, i) => {
-          const sources = messageSources(m);
-          const images = messageImages(m);
-          const model = messageModel(m);
-          // Podpis z modelem pokazujemy pod odpowiedzią na wiadomość ze zdjęciem.
-          const answersPhoto = m.role === "assistant" && i > 0 && messageImages(messages[i - 1]).length > 0;
-          return (
-            <div key={m.id}>
-              {renderAnalyses(i)}
-              <div className={m.role === "user" ? "msg user" : "msg bot"}>
-                {m.role === "assistant" && usedTools(m).length > 0 && (
-                  <div className="tools-used" aria-label="Użyte narzędzia, po kolei">
-                    {usedTools(m).map((t, k) => (
-                      <span key={k} className="tool-step">
-                        {k > 0 && <span className="tool-arrow" aria-hidden="true">→</span>}
-                        <span className="tool-badge">
-                          <span className="tool-num">{k + 1}.</span> {TOOL_LABELS[t.name] ?? `🛠 ${t.name}`}
-                          {t.count > 1 && <span className="tool-count"> ×{t.count}</span>}
-                        </span>
-                      </span>
-                    ))}
-                  </div>
-                )}
-                <span className="author">{m.role === "user" ? "Ty" : "Maria-Luiza"}:</span>{" "}
-                {messageText(m)}
-                {m.role === "assistant" && stepLimitInfo(m).reached && (
-                  <span className={messageText(m).trim() ? "step-limit note" : "step-limit"}>
-                    Przerwałem po {stepLimitInfo(m).limit} krokach.
-                  </span>
-                )}
-                {imageToolParts(m).map((t) => (
-                  <div key={t.toolCallId} className="generated-wrap">
-                    {(t.state === "input-streaming" || t.state === "input-available") && (
-                      <span className="waiting">maluję obraz…</span>
-                    )}
-                    {t.state === "output-error" && <span className="error">Nie udało się wygenerować obrazu.</span>}
-                    {t.state === "output-available" && t.output && !t.output.ok && (
-                      <span className="error">{t.output.error}</span>
-                    )}
-                    {t.state === "output-available" && t.output?.ok && t.output.image && (
-                      <figure className="generated">
-                        {/* eslint-disable-next-line @next/next/no-img-element */}
-                        <img src={t.output.image} alt={t.output.opis} />
-                        <figcaption>
-                          <span className="model-id">model: {t.output.model ?? "nieznany (API nie podało)"}</span>
-                          <a href={t.output.image} download={`obraz-maria-luiza-${t.toolCallId.slice(0, 8)}.png`}>
-                            Pobierz
-                          </a>
-                        </figcaption>
-                      </figure>
-                    )}
-                  </div>
-                ))}
-                {images.length > 0 && (
-                  <div className="thumbs">
-                    {images.map((f, k) => (
-                      <a key={k} href={f.url} target="_blank" rel="noopener noreferrer" title={f.filename ?? "zdjęcie"}>
-                        {/* eslint-disable-next-line @next/next/no-img-element */}
-                        <img src={f.url} alt={f.filename ?? "dołączone zdjęcie"} className="thumb" />
-                      </a>
-                    ))}
-                  </div>
-                )}
-                {(() => {
-                  const timeline = sessionTimeline(m);
-                  return timeline ? <SessionTimeline data={timeline} /> : null;
-                })()}
-                {sources.length > 0 && (
-                  <div className="sources">
-                    <span className="sources-title">Źródła</span>
-                    <ul>
-                      {sources.map((s) => (
-                        <li key={s.sourceId}>
-                          <a href={s.url} target="_blank" rel="noopener noreferrer">
-                            {s.title || s.url}
-                          </a>
-                        </li>
-                      ))}
-                    </ul>
-                    {fetchedAt[m.id] && <span className="sources-date">pobrano: {fetchedAt[m.id]}</span>}
-                  </div>
-                )}
-                {answersPhoto && model && <span className="model-id block">model: {model}</span>}
+      <div className="pane" hidden={mode !== "chat"}>
+        <div className="chat" ref={chatRef} onScroll={onScroll}>
+          <div className="chat-inner">
+            {messages.length === 0 && analyses.length === 0 && (
+              <div className="empty">
+                <p className="empty-title">Dzień dobry! W czym mogę pomóc?</p>
+                <p>Wklej wiadomość klientki, zapytaj o ofertę albo przebieg sesji, dodaj zdjęcie lub poproś o obraz.</p>
               </div>
-            </div>
-          );
-        })}
-        {renderAnalyses(messages.length)}
-        {status === "submitted" && <p className="waiting">Maria-Luiza pisze…</p>}
-        {error && <p className="error">{error.message}</p>}
-      </div>
-
-      {analyzeError && (
-        <div className="attachment">
-          <span className="error">{analyzeError}</span>
+            )}
+            {messages.map((m, i) => {
+              const sources = messageSources(m);
+              const images = messageImages(m);
+              const model = messageModel(m);
+              const msgText = messageText(m);
+              const steps = m.role === "assistant" ? agentSteps(m) : [];
+              const limit = m.role === "assistant" ? stepLimitInfo(m) : { reached: false, limit: 0 };
+              // Podpis z modelem pokazujemy pod odpowiedzią na wiadomość ze zdjęciem.
+              const answersPhoto = m.role === "assistant" && i > 0 && messageImages(messages[i - 1]).length > 0;
+              return (
+                <div key={m.id} className="turn">
+                  {renderAnalyses(i)}
+                  <div className={m.role === "user" ? "msg user" : "msg bot"}>
+                    <span className="author">{m.role === "user" ? "Ty" : "Maria-Luiza"}</span>
+                    {steps.length > 0 && (
+                      <ol className="tools-used" aria-label="Kroki agenta po kolei">
+                        {steps.map((st, k) => (
+                          <li key={st.step} className="tool-step">
+                            {k > 0 && <span className="tool-arrow" aria-hidden="true">→</span>}
+                            <span className="tool-badge" title={`Krok ${st.step}`}>
+                              <span className="tool-num">{st.step}.</span>{" "}
+                              {st.tools.map((t) => TOOL_LABELS[t] ?? `🛠 ${t}`).join(" + ")}
+                            </span>
+                          </li>
+                        ))}
+                      </ol>
+                    )}
+                    {limit.reached && (
+                      <div className="step-limit" role="status">
+                        <strong>Zatrzymałem się po {limit.limit} krokach.</strong> Oto co udało się ustalić:
+                        {!msgText.trim() && (
+                          <ul className="findings">
+                            {findings(m).map((f, k) => (
+                              <li key={k}>{f}</li>
+                            ))}
+                            {findings(m).length === 0 && <li>Narzędzia nie zwróciły jeszcze danych.</li>}
+                          </ul>
+                        )}
+                      </div>
+                    )}
+                    {msgText && <div className="msg-text">{msgText}</div>}
+                    {imageToolParts(m).map((t) => (
+                      <div key={t.toolCallId} className="generated-wrap">
+                        {(t.state === "input-streaming" || t.state === "input-available") && (
+                          <span className="waiting">maluję obraz…</span>
+                        )}
+                        {t.state === "output-error" && <span className="error">Nie udało się wygenerować obrazu.</span>}
+                        {t.state === "output-available" && t.output && !t.output.ok && (
+                          <span className="error">{t.output.error}</span>
+                        )}
+                        {t.state === "output-available" && t.output?.ok && t.output.image && (
+                          <figure className="generated">
+                            {/* eslint-disable-next-line @next/next/no-img-element */}
+                            <img src={t.output.image} alt={t.output.opis} />
+                            <figcaption>
+                              <span className="model-id">model: {t.output.model ?? "nieznany (API nie podało)"}</span>
+                              <a href={t.output.image} download={`obraz-maria-luiza-${t.toolCallId.slice(0, 8)}.png`}>
+                                Pobierz
+                              </a>
+                            </figcaption>
+                          </figure>
+                        )}
+                      </div>
+                    ))}
+                    {images.length > 0 && (
+                      <div className="thumbs">
+                        {images.map((f, k) => (
+                          <a key={k} href={f.url} target="_blank" rel="noopener noreferrer" title={f.filename ?? "zdjęcie"}>
+                            {/* eslint-disable-next-line @next/next/no-img-element */}
+                            <img src={f.url} alt={f.filename ?? "dołączone zdjęcie"} className="thumb" />
+                          </a>
+                        ))}
+                      </div>
+                    )}
+                    {(() => {
+                      const timeline = sessionTimeline(m);
+                      return timeline ? <SessionTimeline data={timeline} /> : null;
+                    })()}
+                    {productPresentations(m).map((p, k) => (
+                      <ProductPresentation key={k} data={p} />
+                    ))}
+                    {sources.length > 0 && (
+                      <div className="sources">
+                        <span className="sources-title">Źródła</span>
+                        <ul>
+                          {sources.map((s, k) => (
+                            <li key={s.sourceId}>
+                              <a
+                                className="source-chip"
+                                href={s.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                title={s.url}
+                              >
+                                <span className="source-num">{k + 1}</span>
+                                <span className="source-title">{s.title || s.url}</span>
+                                <span className="source-host">{hostOf(s.url)}</span>
+                              </a>
+                            </li>
+                          ))}
+                        </ul>
+                        {fetchedAt[m.id] && <span className="sources-date">pobrano: {fetchedAt[m.id]}</span>}
+                      </div>
+                    )}
+                    {answersPhoto && model && <span className="model-id block">model: {model}</span>}
+                  </div>
+                </div>
+              );
+            })}
+            {renderAnalyses(messages.length)}
+            {showTyping && (
+              <div className="msg bot typing" role="status" aria-live="polite">
+                <span className="author">Maria-Luiza</span>
+                <span className="typing-row">
+                  <span className="dots" aria-hidden="true">
+                    <i />
+                    <i />
+                    <i />
+                  </span>
+                  Maria-Luiza pisze…
+                </span>
+              </div>
+            )}
+            {error && <p className="error">{error.message}</p>}
+          </div>
         </div>
-      )}
 
-      {(attachment || attachError) && (
-        <div className="attachment">
-          {attachment && (
-            <>
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img src={attachment.url} alt="Wybrane zdjęcie" className="thumb" />
-              <span className="attachment-name">{attachment.name}</span>
-              <button type="button" className="attachment-remove" onClick={() => setAttachment(null)}>
-                ✕ usuń
+        <div className="composer">
+          <div className="composer-inner">
+            {analyzeError && (
+              <div className="attachment">
+                <span className="error">{analyzeError}</span>
+              </div>
+            )}
+
+            {(attachment || attachError) && (
+              <div className="attachment">
+                {attachment && (
+                  <>
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src={attachment.url} alt="Wybrane zdjęcie" className="thumb" />
+                    <span className="attachment-name">{attachment.name}</span>
+                    <button type="button" className="attachment-remove" onClick={() => setAttachment(null)}>
+                      ✕ usuń
+                    </button>
+                  </>
+                )}
+                {attachError && <span className="error">{attachError}</span>}
+              </div>
+            )}
+
+            <form
+              className="row"
+              onSubmit={(e) => {
+                e.preventDefault();
+                send();
+              }}
+            >
+              <input
+                value={text}
+                onChange={(e) => setText(e.target.value)}
+                placeholder={attachment ? "Zapytaj o zdjęcie…" : "Napisz wiadomość albo opis obrazu…"}
+                aria-label="Wiadomość"
+              />
+              <button type="submit" disabled={!canSend}>
+                {busy ? "Czekaj…" : "Porozmawiajmy"}
               </button>
-            </>
-          )}
-          {attachError && <span className="error">{attachError}</span>}
+            </form>
+
+            <div className="actions media">
+              <input
+                ref={fileRef}
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                hidden
+                onChange={onPickImage}
+              />
+              <button
+                type="button"
+                className="export"
+                onClick={() => fileRef.current?.click()}
+                disabled={busy}
+                title="JPG, PNG lub WEBP, do 4 MB"
+              >
+                📎 Dodaj zdjęcie
+              </button>
+              <button
+                type="button"
+                className="export"
+                onClick={generateImage}
+                disabled={!canGenerate}
+                title={
+                  attachment
+                    ? "Najpierw wyślij albo usuń dołączone zdjęcie"
+                    : trimmed.length > MAX_IMAGE_PROMPT
+                      ? `Opis obrazu może mieć najwyżej ${MAX_IMAGE_PROMPT} znaków (teraz: ${trimmed.length})`
+                      : "Wpisz opis obrazu w polu powyżej"
+                }
+              >
+                🎨 Wygeneruj obraz
+              </button>
+              <input
+                ref={analyzeRef}
+                type="file"
+                accept="image/jpeg,image/png,image/webp,application/pdf"
+                hidden
+                onChange={onPickAnalyzeFile}
+              />
+              <button
+                type="button"
+                className="export"
+                onClick={() => analyzeRef.current?.click()}
+                disabled={analyzing}
+                title="Wynik w formacie JSON. Tekst z pola wiadomości zostanie wysłany jako pytanie do pliku. Zdjęcia do 4 MB, PDF do 3 MB."
+              >
+                {analyzing ? "Analizuję…" : "🔍 Analizuj obraz/PDF"}
+              </button>
+              {trimmed.length > MAX_IMAGE_PROMPT && (
+                <span className="counter">
+                  {trimmed.length}/{MAX_IMAGE_PROMPT}
+                </span>
+              )}
+              <span className="spacer" />
+              <button
+                type="button"
+                className="export"
+                onClick={() => downloadMarkdown(messages, analyses, fetchedAt)}
+                disabled={(messages.length === 0 && analyses.length === 0) || busy}
+                title="Pobierz rozmowę jako plik Markdown"
+              >
+                Eksportuj .md
+              </button>
+            </div>
+          </div>
         </div>
-      )}
-
-      <form
-        className="row"
-        onSubmit={(e) => {
-          e.preventDefault();
-          send();
-        }}
-      >
-        <input
-          value={text}
-          onChange={(e) => setText(e.target.value)}
-          placeholder={attachment ? "Zapytaj o zdjęcie…" : "Napisz wiadomość albo opis obrazu…"}
-        />
-        <button type="submit" disabled={!canSend}>
-          {busy ? "Czekaj…" : "Porozmawiajmy"}
-        </button>
-      </form>
-
-      <div className="actions media">
-        <input
-          ref={fileRef}
-          type="file"
-          accept="image/jpeg,image/png,image/webp"
-          hidden
-          onChange={onPickImage}
-        />
-        <button
-          type="button"
-          className="export"
-          onClick={() => fileRef.current?.click()}
-          disabled={busy}
-          title="JPG, PNG lub WEBP, do 4 MB"
-        >
-          📎 Dodaj zdjęcie
-        </button>
-        <button
-          type="button"
-          className="export"
-          onClick={generateImage}
-          disabled={!canGenerate}
-          title={
-            attachment
-              ? "Najpierw wyślij albo usuń dołączone zdjęcie"
-              : trimmed.length > MAX_IMAGE_PROMPT
-                ? `Opis obrazu może mieć najwyżej ${MAX_IMAGE_PROMPT} znaków (teraz: ${trimmed.length})`
-                : "Wpisz opis obrazu w polu powyżej"
-          }
-        >
-          🎨 Wygeneruj obraz
-        </button>
-        <input
-          ref={analyzeRef}
-          type="file"
-          accept="image/jpeg,image/png,image/webp,application/pdf"
-          hidden
-          onChange={onPickAnalyzeFile}
-        />
-        <button
-          type="button"
-          className="export"
-          onClick={() => analyzeRef.current?.click()}
-          disabled={analyzing}
-          title="Wynik w formacie JSON. Tekst z pola wiadomości zostanie wysłany jako pytanie do pliku. Zdjęcia do 4 MB, PDF do 3 MB."
-        >
-          {analyzing ? "Analizuję…" : "🔍 Analizuj obraz/PDF"}
-        </button>
-        {trimmed.length > MAX_IMAGE_PROMPT && (
-          <span className="counter">{trimmed.length}/{MAX_IMAGE_PROMPT}</span>
-        )}
-        <span className="spacer" />
-        <button
-          type="button"
-          className="export"
-          onClick={() => downloadMarkdown(messages, analyses, fetchedAt)}
-          disabled={(messages.length === 0 && analyses.length === 0) || busy}
-          title="Pobierz rozmowę jako plik Markdown"
-        >
-          Eksportuj .md
-        </button>
-      </div>
       </div>
     </main>
   );

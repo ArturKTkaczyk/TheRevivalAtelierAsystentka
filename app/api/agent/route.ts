@@ -5,8 +5,7 @@ import { httpStatusFor, parseAnalyzeBody, structuredOutputSupport, UNSUPPORTED_H
 import { runAnalysis } from "../../../lib/analysis-ai";
 import { hasValidSession } from "../../../lib/auth";
 import { parseFileAnalysisBody, runFileAnalysis } from "../../../lib/file-analysis-ai";
-import { createImageGenerator, createImageTool } from "../../../lib/image-tool";
-import { aktualnyCzas, przebiegSesji } from "../../../lib/tools";
+import { buildAgentTools } from "../../../lib/agent-tools";
 
 // Jeden endpoint agenta:
 //   mode "chat"    → rozmowa ze streamingiem i narzędziami
@@ -67,15 +66,8 @@ export async function POST(req: Request) {
       return textError("Pole forceImage musi być true albo false.", 400);
     }
 
-    const tools = {
-      // Gotowe narzędzie OpenRouter: wyszukiwanie w internecie (engine "native" = Google dla Gemini).
-      web_search: openrouter.tools.webSearch({ maxResults: 3, engine: "native" }),
-      // Generowanie obrazu — obraz do przeglądarki, do modelu tylko „obraz wygenerowany”.
-      generujObraz: createImageTool(createImageGenerator(apiKey)),
-      // Narzędzia z warsztatu 1.
-      aktualnyCzas,
-      przebiegSesji,
-    };
+    // Wszystkie narzędzia agenta: wyszukiwanie, obraz, warsztat 1 i nowy zestaw (lib/agent-tools).
+    const tools = buildAgentTools({ openrouter, apiKey });
 
     return runAgentChat({
       model: openrouter.chat(model),

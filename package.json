@@ -7,7 +7,8 @@
     "build": "next build",
     "start": "next start",
     "test:analiza": "node --experimental-strip-types --no-warnings --import ./tests/register.mjs --test tests/analysis.test.mjs",
-    "test:agent": "node --experimental-strip-types --no-warnings --import ./tests/register.mjs --test tests/agent.test.mjs"
+    "test:agent": "node --experimental-strip-types --no-warnings --import ./tests/register.mjs --test tests/agent.test.mjs",
+    "test:narzedzia": "node --experimental-strip-types --no-warnings --import ./tests/register.mjs --test tests/agent-tools.test.mjs"
   },
   "dependencies": {
     "@ai-sdk/react": "^4.0.167",

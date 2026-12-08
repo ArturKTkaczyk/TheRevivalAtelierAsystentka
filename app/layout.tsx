@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { Cormorant_Garamond, Jost, Pinyon_Script } from "next/font/google";
 import "./globals.css";
+import { THEME_SCRIPT } from "../lib/theme";
 
 // Nagłówki — elegancki serif
 const heading = Cormorant_Garamond({
@@ -34,6 +35,10 @@ export default function RootLayout({ children }: { children: ReactNode }) {
       className={`${heading.variable} ${body.variable} ${accent.variable}`}
       suppressHydrationWarning
     >
+      <head>
+        {/* Motyw (jasny/ciemny) ustawiany przed narysowaniem strony — bez mignięcia. */}
+        <script dangerouslySetInnerHTML={{ __html: THEME_SCRIPT }} />
+      </head>
       <body suppressHydrationWarning>{children}</body>
     </html>
   );

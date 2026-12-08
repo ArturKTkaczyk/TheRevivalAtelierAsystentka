@@ -6,6 +6,18 @@ import { runAnalysis } from "../../../lib/analysis-ai";
 import { hasValidSession } from "../../../lib/auth";
 import { parseFileAnalysisBody, runFileAnalysis } from "../../../lib/file-analysis-ai";
 import { buildAgentTools } from "../../../lib/agent-tools";
+import {
+  conversationExists,
+  createConversation,
+  messageToStoredText,
+  parseConversationId,
+  saveTurn,
+  titleFrom,
+  updateConversationTitle,
+} from "../../../lib/chat-store";
+import { generateConversationTitle } from "../../../lib/conversation-title";
+import { getSupabase } from "../../../lib/supabase";
+import { EMPTY_PROFILE, loadProfile, profileForInstructions } from "../../../lib/user-profile";
 
 // Jeden endpoint agenta:
 //   mode "chat"    → rozmowa ze streamingiem i narzędziami
@@ -66,8 +78,42 @@ export async function POST(req: Request) {
       return textError("Pole forceImage musi być true albo false.", 400);
     }
 
-    // Wszystkie narzędzia agenta: wyszukiwanie, obraz, warsztat 1 i nowy zestaw (lib/agent-tools).
-    const tools = buildAgentTools({ openrouter, apiKey });
+    if (rest.conversationId != null && parseConversationId(rest.conversationId) === null) {
+      return textError("Nieprawidłowe id rozmowy.", 400);
+    }
+
+    // Pamięć rozmów (Supabase). Sesja jest już sprawdzona na początku POST.
+    // Pierwsza wiadomość tworzy nową rozmowę; bez konfiguracji bazy czat działa dalej, tylko bez zapisu.
+    const db = getSupabase();
+    let conversationId: number | null = parseConversationId(rest.conversationId);
+    let isNewConversation = false;
+    if (db) {
+      try {
+        if (!conversationId || !(await conversationExists(db, conversationId))) {
+          const firstUser = messages.find((m) => m.role === "user");
+          // Tymczasowy tytuł z pytania — po pierwszej odpowiedzi model nada właściwy.
+          conversationId = await createConversation(db, titleFrom(firstUser));
+          isNewConversation = true;
+        }
+      } catch (e) {
+        console.error("Supabase niedostępny — rozmowa nie zostanie zapisana:", e);
+        conversationId = null;
+      }
+    }
+
+    // Profil użytkownika z bazy — przed każdą odpowiedzią, dołączany do instrukcji jako dane.
+    let profile = EMPTY_PROFILE;
+    if (db) {
+      try {
+        profile = await loadProfile(db);
+      } catch (e) {
+        console.error("Nie udało się wczytać profilu użytkownika:", e);
+      }
+    }
+
+    // Wszystkie narzędzia agenta: wyszukiwanie, obraz, warsztat 1, nowy zestaw i pamięć profilu (lib/agent-tools).
+    const tools = buildAgentTools({ openrouter, apiKey, db });
+    const savedConversation = conversationId;
 
     return runAgentChat({
       model: openrouter.chat(model),
@@ -75,6 +121,28 @@ export async function POST(req: Request) {
       tools,
       messages,
       forceTool: rest.forceImage ? "generujObraz" : undefined,
+      conversationId: savedConversation,
+      userProfile: profileForInstructions(profile),
+      // Zapis RAZ, po zakończeniu odpowiedzi: najpierw pytanie, potem odpowiedź.
+      onTurnEnd:
+        db && savedConversation
+          ? async ({ user, assistant }) => {
+              await saveTurn(db, savedConversation, { user, assistant });
+              // Po PIERWSZEJ odpowiedzi model nadaje rozmowie tytuł (3–5 słów, w stylu atelier).
+              if (isNewConversation && user) {
+                try {
+                  const title = await generateConversationTitle(
+                    openrouter.chat(model),
+                    messageToStoredText(user),
+                    messageToStoredText(assistant),
+                  );
+                  if (title) await updateConversationTitle(db, savedConversation, title);
+                } catch (e) {
+                  console.error("Nie udało się nadać tytułu rozmowie:", e);
+                }
+              }
+            }
+          : undefined,
     });
   }
 

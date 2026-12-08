@@ -4,10 +4,12 @@ import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport, getToolName, isToolUIPart, type FileUIPart, type SourceUrlUIPart, type UIMessage } from "ai";
 import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import AnalysisPanel from "./analysis-panel";
+import Link from "next/link";
 import ThemeToggle from "./theme-toggle";
 import type { PrzebiegSesji } from "../lib/session-process";
 import type { GeneratedImageOutput } from "../lib/image-tool";
 import type { PrezentacjaOutput } from "../lib/agent-tools/prezentacja";
+import type { ConversationSummary } from "../lib/chat-store";
 import {
   ANALYZE_FILE_TYPES,
   MAX_ANALYZE_IMAGE_BYTES,
@@ -48,6 +50,7 @@ const TOOL_LABELS: Record<string, string> = {
   biuroPodrozy: "✈️ biuro podróży",
   prezentacjaProduktu: "🖼️ prezentacja produktu",
   diagnostyka: "🩺 diagnostyka",
+  zapiszProfil: "🧠 zapiszProfil",
 };
 
 /** Wyniki narzędzia prezentacjaProduktu (galeria zdjęć poglądowych). */
@@ -116,13 +119,24 @@ function slimForRequest(messages: UIMessage[]): UIMessage[] {
   })) as UIMessage[];
 }
 
-/** Czat rozmawia z jednym endpointem agenta w trybie "chat". */
-const chatTransport = new DefaultChatTransport<UIMessage>({
-  api: "/api/agent",
-  prepareSendMessagesRequest: ({ id, messages, body }) => ({
-    body: { ...body, id, mode: "chat", messages: slimForRequest(messages) },
-  }),
-});
+/**
+ * Czat rozmawia z jednym endpointem agenta w trybie "chat".
+ * `getConversationId` daje aktualne id rozmowy w bazie (null = nowa rozmowa, serwer ją utworzy).
+ */
+function createChatTransport(getConversationId: () => number | null) {
+  return new DefaultChatTransport<UIMessage>({
+    api: "/api/agent",
+    prepareSendMessagesRequest: ({ id, messages, body }) => ({
+      body: { ...body, id, mode: "chat", conversationId: getConversationId(), messages: slimForRequest(messages) },
+    }),
+  });
+}
+
+/** Id rozmowy z metadanych odpowiedzi (serwer dopisuje je po utworzeniu rozmowy w bazie). */
+function metadataConversationId(m: UIMessage): number | null {
+  const v = (m.metadata as { conversationId?: unknown } | undefined)?.conversationId;
+  return typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : null;
+}
 
 /** Wynik narzędzia przebiegSesji w danej wiadomości (jeśli było użyte i skończyło działać). */
 function sessionTimeline(m: UIMessage): PrzebiegSesji | null {
@@ -238,6 +252,12 @@ function findings(m: UIMessage): string[] {
           return `przebieg sesji — kroków: ${(o.kroki as unknown[] | undefined)?.length ?? 0}`;
         case "generujObraz":
           return "obraz wygenerowany";
+        case "zapiszProfil": {
+          const z = o.zapisano as { imie?: string; fakty?: Record<string, string> } | undefined;
+          return [z?.imie ? `imię: ${z.imie}` : "", ...Object.entries(z?.fakty ?? {}).map(([k, val]) => `${k}: ${val}`)]
+            .filter(Boolean)
+            .join(", ");
+        }
         case "diagnostyka":
           return `model ${v("model")}, narzędzi: ${(o.narzedzia as unknown[] | undefined)?.length ?? 0}`;
         default:
@@ -419,9 +439,123 @@ function downloadMarkdown(
   URL.revokeObjectURL(url);
 }
 
-export default function Chat() {
+/** Powitanie na start nowej rozmowy: po imieniu z profilu albo z pytaniem, jak się zwracać. */
+const GREETING_PREFIX = "powitanie-";
+function greetingMessage(name: string | null): UIMessage {
+  const text = name
+    ? `Dzień dobry, ${name}! Miło Cię znowu widzieć. W czym mogę dziś pomóc — list od klientki, oferta, przebieg sesji, a może obraz?`
+    : "Dzień dobry! Jestem Maria-Luiza, asystentka The Revival Atelier. Jak mam się do Ciebie zwracać? I w czym mogę dziś pomóc?";
+  return { id: `${GREETING_PREFIX}${crypto.randomUUID()}`, role: "assistant", parts: [{ type: "text", text }] };
+}
+const isGreeting = (m: UIMessage) => m.id.startsWith(GREETING_PREFIX);
+
+/** Imię zapisane w tej odpowiedzi narzędziem zapiszProfil (do powitania w kolejnej nowej rozmowie). */
+function savedName(m: UIMessage): string | null {
+  for (const p of m.parts) {
+    if (isToolUIPart(p) && getToolName(p) === "zapiszProfil" && p.state === "output-available") {
+      const imie = (p.output as { zapisano?: { imie?: string } } | undefined)?.zapisano?.imie;
+      if (imie) return imie;
+    }
+  }
+  return null;
+}
+
+/** Data rozmowy do listy historii, np. „8 gru, 14:29”. */
+function shortDate(iso: string) {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime())
+    ? ""
+    : d.toLocaleString("pl-PL", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+}
+
+export default function Chat({
+  initialConversationId = null,
+  initialMessages = [],
+  initialConversations = [],
+  historyEnabled = false,
+  profileName = null,
+}: {
+  /** Ostatnia rozmowa wczytana z bazy przez serwer (app/page.tsx). */
+  initialConversationId?: number | null;
+  initialMessages?: UIMessage[];
+  /** Lista rozmów do panelu „Historia”. */
+  initialConversations?: ConversationSummary[];
+  /** Czy serwer ma skonfigurowaną bazę rozmów. */
+  historyEnabled?: boolean;
+  /** Imię z profilu (tabela user_profiles) — do powitania w nowej rozmowie. */
+  profileName?: string | null;
+}) {
+  // Aktualne imię z profilu (odświeżane przy „Nowej rozmowie” i po zapisie przez agenta).
+  const nameRef = useRef<string | null>(profileName);
   const [text, setText] = useState("");
-  const { messages, sendMessage, status, error, clearError } = useChat({ transport: chatTransport });
+
+  // Rozmowa w bazie: id trzymamy też w ref, żeby transport zawsze wysłał aktualne.
+  const [conversationId, setConversationId] = useState<number | null>(initialConversationId);
+  const conversationIdRef = useRef<number | null>(initialConversationId);
+  const [transport] = useState(() => createChatTransport(() => conversationIdRef.current));
+
+  // Klucz czatu w useChat: nowy klucz = nowy czat z podanymi wiadomościami startowymi
+  // (pusty przy „Nowej rozmowie”, wczytany z bazy przy otwarciu rozmowy z historii).
+  const [chatState, setChatState] = useState(() => ({
+    key: initialConversationId ? `rozmowa-${initialConversationId}` : crypto.randomUUID(),
+    // Nowa rozmowa (bez wczytanej z bazy) zaczyna się powitaniem.
+    messages: initialConversationId || initialMessages.length > 0 ? initialMessages : [greetingMessage(profileName)],
+  }));
+  const { messages, sendMessage, status, error, clearError } = useChat({
+    id: chatState.key,
+    messages: chatState.messages,
+    transport,
+    // Po każdej odpowiedzi odśwież historię (nowa rozmowa, tytuł nadany przez model).
+    onFinish: () => {
+      void refreshHistory();
+    },
+  });
+
+  // Agent zapisał imię — kolejna nowa rozmowa przywita po nowym imieniu.
+  useEffect(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const n = savedName(messages[i]);
+      if (n) {
+        nameRef.current = n;
+        break;
+      }
+    }
+  }, [messages]);
+  const hasContent = messages.some((m) => !isGreeting(m));
+
+  // Serwer podaje id rozmowy w metadanych odpowiedzi — zapamiętaj je do kolejnych pytań.
+  useEffect(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const id = metadataConversationId(messages[i]);
+      if (id) {
+        if (id !== conversationIdRef.current) {
+          conversationIdRef.current = id;
+          setConversationId(id);
+        }
+        break;
+      }
+    }
+  }, [messages]);
+
+  // ---------- Historia rozmów ----------
+  const [history, setHistory] = useState<ConversationSummary[]>(initialConversations);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false); // na telefonie panel jest chowany
+  const [confirmDelete, setConfirmDelete] = useState<number | null>(null);
+  const [historyBusy, setHistoryBusy] = useState<number | null>(null); // id rozmowy w trakcie otwierania/usuwania
+
+  async function refreshHistory() {
+    if (!historyEnabled) return;
+    try {
+      const res = await fetch("/api/conversations", { cache: "no-store" });
+      if (!res.ok) throw new Error(await res.text());
+      const data: { conversations: ConversationSummary[] } = await res.json();
+      setHistory(data.conversations);
+      setHistoryError(null);
+    } catch {
+      setHistoryError("Nie udało się odświeżyć historii.");
+    }
+  }
 
   const [mode, setMode] = useState<"chat" | "analysis">("chat");
 
@@ -446,6 +580,75 @@ export default function Chat() {
     setFetchedAt((prev) => ({ ...prev, ...Object.fromEntries(fresh.map((m) => [m.id, now])) }));
   }, [messages, fetchedAt]);
   const busy = status === "submitted" || status === "streaming";
+
+  /** Przełącza czat na podaną rozmowę (null = nowa, pusta). */
+  function startChat(id: number | null, startMessages: UIMessage[]) {
+    if (error) clearError();
+    conversationIdRef.current = id;
+    setConversationId(id);
+    setChatState({ key: id ? `rozmowa-${id}-${Date.now()}` : crypto.randomUUID(), messages: startMessages });
+    setAnalyses([]);
+    setText("");
+    setAttachment(null);
+    setAttachError(null);
+    setAnalyzeError(null);
+    setConfirmDelete(null);
+    setHistoryOpen(false);
+    stickToBottom.current = true;
+  }
+
+  /** Aktualne imię z profilu (strona /profile mogła je zmienić); przy błędzie — ostatnie znane. */
+  async function currentName(): Promise<string | null> {
+    if (!historyEnabled) return nameRef.current;
+    try {
+      const res = await fetch("/api/profile", { cache: "no-store" });
+      if (res.ok) nameRef.current = ((await res.json()) as { name: string | null }).name ?? null;
+    } catch {
+      /* zostaje ostatnie znane imię */
+    }
+    return nameRef.current;
+  }
+
+  /** „Nowa rozmowa”: czat z powitaniem; poprzednia rozmowa zostaje zapisana w bazie. */
+  async function newConversation() {
+    if (busy) return;
+    startChat(null, [greetingMessage(await currentName())]);
+  }
+
+  /** Otwiera rozmowę z historii (wiadomości wczytane z bazy). */
+  async function openConversation(id: number) {
+    if (busy || historyBusy !== null || id === conversationId) return;
+    setHistoryBusy(id);
+    try {
+      const res = await fetch(`/api/conversations/${id}`, { cache: "no-store" });
+      if (!res.ok) throw new Error(await res.text());
+      const data: { messages: UIMessage[] } = await res.json();
+      startChat(id, data.messages);
+      setHistoryError(null);
+    } catch (e) {
+      setHistoryError(e instanceof Error && e.message ? e.message : "Nie udało się otworzyć rozmowy.");
+    } finally {
+      setHistoryBusy(null);
+    }
+  }
+
+  /** Usuwa rozmowę z bazy (po potwierdzeniu). Usunięcie otwartej rozmowy otwiera pustą. */
+  async function deleteConversation(id: number) {
+    if (historyBusy !== null || (busy && id === conversationId)) return;
+    setHistoryBusy(id);
+    try {
+      const res = await fetch(`/api/conversations/${id}`, { method: "DELETE" });
+      if (!res.ok && res.status !== 404) throw new Error(await res.text());
+      setHistory((prev) => prev.filter((c) => c.id !== id));
+      setConfirmDelete(null);
+      setHistoryError(null);
+      if (id === conversationIdRef.current) startChat(null, [greetingMessage(await currentName())]);
+    } catch (e) {
+      setHistoryError(e instanceof Error && e.message ? e.message : "Nie udało się usunąć rozmowy.");
+    } finally {
+      setHistoryBusy(null);
+    }
+  }
 
   // Okno rozmowy ma stałą wysokość i własny pasek przewijania.
   // Przy nowych wiadomościach przewija się na dół — chyba że ktoś czyta wyżej.
@@ -667,6 +870,9 @@ export default function Chat() {
             <p>Maria-Luiza przygotowuje szkice odpowiedzi dla klientek — oferta, przebieg sesji, obrazy i analiza plików.</p>
           </div>
           <ThemeToggle />
+          <Link href="/profile" className="logout header-link" title="Co Maria-Luiza o Tobie pamięta">
+            Profil
+          </Link>
           <button type="button" className="logout" onClick={logout}>
             Wyjdź
           </button>
@@ -700,10 +906,79 @@ export default function Chat() {
         </div>
       </div>
 
-      <div className="pane" hidden={mode !== "chat"}>
+      <div className={historyEnabled ? "pane pane-with-history" : "pane"} hidden={mode !== "chat"}>
+        {historyEnabled && (
+          <aside className={historyOpen ? "history open" : "history"} aria-label="Historia rozmów">
+            <div className="history-head">
+              <span className="history-title">Historia</span>
+              <button type="button" className="history-new" onClick={newConversation} disabled={busy}>
+                ✚ Nowa
+              </button>
+            </div>
+            {historyError && <p className="history-error">{historyError}</p>}
+            {history.length === 0 ? (
+              <div className="history-empty">
+                <p className="history-empty-sign">Maria-Luiza</p>
+                <p>
+                  Tu będą czekać nasze rozmowy. Napisz do mnie pierwszą wiadomość — wkleisz list od klientki, zapytasz
+                  o pakiet albo przebieg sesji, a ja przygotuję elegancki szkic odpowiedzi.
+                </p>
+              </div>
+            ) : (
+              <ul className="history-list">
+                {history.map((c) => (
+                  <li key={c.id} className={c.id === conversationId ? "history-item active" : "history-item"}>
+                    {confirmDelete === c.id ? (
+                      <div className="history-confirm" role="alertdialog" aria-label="Potwierdź usunięcie rozmowy">
+                        <span>Usunąć „{c.title}” razem z wiadomościami?</span>
+                        <div>
+                          <button
+                            type="button"
+                            className="danger"
+                            onClick={() => deleteConversation(c.id)}
+                            disabled={historyBusy !== null}
+                            autoFocus
+                          >
+                            {historyBusy === c.id ? "Usuwam…" : "Tak, usuń"}
+                          </button>
+                          <button type="button" onClick={() => setConfirmDelete(null)} disabled={historyBusy !== null}>
+                            Anuluj
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          className="history-open"
+                          onClick={() => openConversation(c.id)}
+                          disabled={busy || historyBusy !== null}
+                          aria-current={c.id === conversationId ? "true" : undefined}
+                        >
+                          <span className="history-item-title">{historyBusy === c.id ? "Otwieram…" : c.title}</span>
+                          <span className="history-item-date">{shortDate(c.createdAt)}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="history-delete"
+                          onClick={() => setConfirmDelete(c.id)}
+                          disabled={historyBusy !== null || (busy && c.id === conversationId)}
+                          title="Usuń rozmowę"
+                        >
+                          Usuń
+                        </button>
+                      </>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </aside>
+        )}
+        <div className="pane-main">
         <div className="chat" ref={chatRef} onScroll={onScroll}>
           <div className="chat-inner">
-            {messages.length === 0 && analyses.length === 0 && (
+            {!hasContent && messages.length === 0 && analyses.length === 0 && (
               <div className="empty">
                 <p className="empty-title">Dzień dobry! W czym mogę pomóc?</p>
                 <p>Wklej wiadomość klientki, zapytaj o ofertę albo przebieg sesji, dodaj zdjęcie lub poproś o obraz.</p>
@@ -879,6 +1154,29 @@ export default function Chat() {
             </form>
 
             <div className="actions media">
+              {historyEnabled && (
+                <button
+                  type="button"
+                  className="export history-toggle"
+                  onClick={() => setHistoryOpen((v) => !v)}
+                  aria-expanded={historyOpen}
+                >
+                  ☰ Historia
+                </button>
+              )}
+              <button
+                type="button"
+                className="export"
+                onClick={newConversation}
+                disabled={busy || (!hasContent && analyses.length === 0)}
+                title={
+                  conversationId
+                    ? `Zacznij pustą rozmowę — rozmowa nr ${conversationId} zostaje zapisana`
+                    : "Zacznij pustą rozmowę"
+                }
+              >
+                ✚ Nowa rozmowa
+              </button>
               <input
                 ref={fileRef}
                 type="file"
@@ -936,13 +1234,14 @@ export default function Chat() {
                 type="button"
                 className="export"
                 onClick={() => downloadMarkdown(messages, analyses, fetchedAt)}
-                disabled={(messages.length === 0 && analyses.length === 0) || busy}
+                disabled={(!hasContent && analyses.length === 0) || busy}
                 title="Pobierz rozmowę jako plik Markdown"
               >
                 Eksportuj .md
               </button>
             </div>
           </div>
+        </div>
         </div>
       </div>
     </main>

@@ -1,6 +1,7 @@
 // Tryb "chat" w /api/agent: streamText + narzędzia + limit kroków.
 import {
   convertToModelMessages,
+  createIdGenerator,
   createUIMessageStreamResponse,
   isStepCount,
   streamText,
@@ -27,6 +28,9 @@ export async function runAgentChat({
   tools,
   messages,
   forceTool,
+  conversationId,
+  onTurnEnd,
+  userProfile,
 }: {
   model: LanguageModel;
   modelName: string;
@@ -34,10 +38,20 @@ export async function runAgentChat({
   messages: UIMessage[];
   /** Nazwa narzędzia, które model MUSI wywołać w pierwszym kroku (np. przycisk „Wygeneruj obraz”). */
   forceTool?: string;
+  /** Id rozmowy w bazie — trafia do metadanych wiadomości, żeby przeglądarka wysłała je przy następnym pytaniu. */
+  conversationId?: number | null;
+  /**
+   * Wywoływane RAZ, po zakończeniu całej odpowiedzi (nie przy każdym kawałku streamingu):
+   * ostatnia wiadomość użytkownika z zapytania i gotowa odpowiedź agenta.
+   */
+  onTurnEnd?: (turn: { user?: UIMessage; assistant: UIMessage; isAborted: boolean }) => Promise<void> | void;
+  /** Profil użytkownika z bazy jako blok tekstu (lib/user-profile.ts) — dołączany do instrukcji jako DANE. */
+  userProfile?: string;
 }) {
+  const instructions = userProfile ? `${CHAT_INSTRUCTIONS}\n\n${userProfile}` : CHAT_INSTRUCTIONS;
   const result = streamText({
     model,
-    instructions: CHAT_INSTRUCTIONS,
+    instructions,
     // Te same `tools` co w streamText — dzięki temu toModelOutput działa też dla starszych wiadomości z historii.
     messages: await convertToModelMessages(messages, { tools }),
     tools,
@@ -46,7 +60,7 @@ export async function runAgentChat({
     prepareStep: ({ stepNumber }) => {
       // Ostatni krok: bez narzędzi — model musi napisać, co udało się ustalić (zamiast pustej odpowiedzi).
       if (stepNumber === MAX_STEPS - 1) {
-        return { toolChoice: "none", instructions: `${CHAT_INSTRUCTIONS}\n\n${LAST_STEP_RULES}` };
+        return { toolChoice: "none", instructions: `${instructions}\n\n${LAST_STEP_RULES}` };
       }
       if (forceTool && stepNumber === 0) return { toolChoice: { type: "tool", toolName: forceTool } };
       return undefined;
@@ -70,14 +84,36 @@ export async function runAgentChat({
     }),
   );
 
+  // Odpowiedź liczy się do końca także wtedy, gdy przeglądarka się rozłączy — wtedy onEnd i tak zapisze rozmowę.
+  if (onTurnEnd) result.consumeStream();
+  const lastUser = [...messages].reverse().find((m) => m.role === "user");
+
   return createUIMessageStreamResponse({
     stream: toUIMessageStream({
       stream,
       tools,
+      // Stałe id odpowiedzi nadane na serwerze — to samo trafia do przeglądarki i do bazy (bez duplikatów).
+      originalMessages: messages,
+      generateMessageId: createIdGenerator({ prefix: "msg", size: 16 }),
+      ...(onTurnEnd
+        ? {
+            onEnd: async ({ responseMessage, isAborted }) => {
+              try {
+                await onTurnEnd({ user: lastUser, assistant: responseMessage, isAborted });
+              } catch (e) {
+                // Błąd zapisu nie psuje rozmowy — tylko trafia do logów serwera.
+                console.error("Nie udało się zapisać rozmowy:", e);
+              }
+            },
+          }
+        : {}),
       // Metadane wiadomości: model z API, liczba kroków i informacja o przerwaniu przez limit.
       messageMetadata: ({ part }) =>
-        part.type === "finish"
+        part.type === "start" && conversationId
+          ? { conversationId }
+          : part.type === "finish"
           ? {
+              ...(conversationId ? { conversationId } : {}),
               model: usedModel ?? null,
               steps,
               stepLimit: MAX_STEPS,

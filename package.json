@@ -8,11 +8,15 @@
     "start": "next start",
     "test:analiza": "node --experimental-strip-types --no-warnings --import ./tests/register.mjs --test tests/analysis.test.mjs",
     "test:agent": "node --experimental-strip-types --no-warnings --import ./tests/register.mjs --test tests/agent.test.mjs",
-    "test:narzedzia": "node --experimental-strip-types --no-warnings --import ./tests/register.mjs --test tests/agent-tools.test.mjs"
+    "test:narzedzia": "node --experimental-strip-types --no-warnings --import ./tests/register.mjs --test tests/agent-tools.test.mjs",
+    "test:pamiec": "node --experimental-strip-types --no-warnings --import ./tests/register.mjs --test tests/chat-store.test.mjs",
+    "test:profil": "node --experimental-strip-types --no-warnings --import ./tests/register.mjs --test tests/user-profile.test.mjs"
   },
   "dependencies": {
     "@ai-sdk/react": "^4.0.167",
     "@openrouter/ai-sdk-provider": "^3.1.0",
+    "@supabase/server": "^1.10.0",
+    "@supabase/supabase-js": "^2.120.0",
     "ai": "^7.0.163",
     "next": "^16.4.5",
     "react": "^19.3.1",

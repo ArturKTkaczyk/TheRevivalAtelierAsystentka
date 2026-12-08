@@ -11,6 +11,8 @@ export const ZMIENNE_SRODOWISKOWE = [
   "SERPER_API_KEY",
   "TAVILY_API_KEY",
   "UNSPLASH_ACCESS_KEY",
+  "SUPABASE_URL",
+  "SUPABASE_SECRET_KEY",
 ] as const;
 
 export function createDiagnostyka({ narzedzia, limitKrokow }: { narzedzia: string[]; limitKrokow: number }) {

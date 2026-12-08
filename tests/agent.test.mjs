@@ -210,7 +210,7 @@ test("zestaw narzędzi: wszystkie trafiają do modelu, kalkulator działa w pęt
   const all = buildAgentTools({ openrouter: createOpenRouter({ apiKey: "test" }), apiKey: "test", imageGenerator: fakeGenerator });
   const expected = [
     "web_search", "generujObraz", "przebiegSesji", "czas", "pogoda", "waluty", "swieta", "wikipedia",
-    "kalkulator", "notatki", "stylizacje", "biuroPodrozy", "prezentacjaProduktu", "diagnostyka",
+    "kalkulator", "notatki", "stylizacje", "biuroPodrozy", "prezentacjaProduktu", "diagnostyka", "zapiszProfil",
   ];
   assert.deepEqual(Object.keys(all).sort(), [...expected].sort());
 
